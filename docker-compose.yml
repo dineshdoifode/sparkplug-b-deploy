@@ -1,0 +1,153 @@
+version: "3.8"
+
+# ─────────────────────────────────────────────────────────────────
+#  Sparkplug B Explained — Full Stack
+#  Brokers : Mosquitto (edge) · EMQX (cloud) · RabbitMQ (backend)
+#  Storage : TimescaleDB (time-series)
+#  Viz     : Grafana
+#  Services: spb-publisher (simulates ESP32) · spb-consumer
+# ─────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── MOSQUITTO (lightweight edge broker) ──────────────────────
+  mosquitto:
+    image: eclipse-mosquitto:2.0
+    container_name: mosquitto
+    ports:
+      - "1883:1883"   # MQTT
+      - "9001:9001"   # WebSocket
+    volumes:
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf
+      - mosquitto_data:/mosquitto/data
+      - mosquitto_log:/mosquitto/log
+    restart: unless-stopped
+    networks:
+      - iot_net
+
+  # ── EMQX (cloud-grade broker, Sparkplug B native) ────────────
+  emqx:
+    image: emqx/emqx:5.6.0
+    container_name: emqx
+    ports:
+      - "1884:1883"    # MQTT
+      - "8084:8083"    # MQTT WebSocket
+      - "18083:18083"  # Dashboard  →  http://localhost:18083
+                       #             user: admin  pass: admin123
+      - "8883:8883"    # MQTT TLS (optional)
+    environment:
+      EMQX_NAME: emqx
+      EMQX_HOST: "127.0.0.1"
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: admin123
+      EMQX_MQTT__RETAIN_AVAILABLE: "true"
+      EMQX_MQTT__MAX_PACKET_SIZE: 5MB
+    volumes:
+      - emqx_data:/opt/emqx/data
+      - emqx_log:/opt/emqx/log
+    restart: unless-stopped
+    networks:
+      - iot_net
+
+  # ── RABBITMQ (general-purpose broker, MQTT via plugin) ───────
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"    # AMQP
+      - "1885:1883"    # MQTT (plugin)
+      - "15672:15672"  # Management UI  →  http://localhost:15672
+                       #                   user: admin  pass: admin123
+    environment:
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: admin123
+    volumes:
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf
+      - rabbitmq_data:/var/lib/rabbitmq
+    restart: unless-stopped
+    networks:
+      - iot_net
+
+  # ── TIMESCALEDB ───────────────────────────────────────────────
+  timescaledb:
+    image: timescale/timescaledb:latest-pg15
+    container_name: timescaledb
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: iotuser
+      POSTGRES_PASSWORD: iotpass
+      POSTGRES_DB: iotdb
+    volumes:
+      - tsdb_data:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    restart: unless-stopped
+    networks:
+      - iot_net
+
+  # ── GRAFANA ───────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: grafana
+    ports:
+      - "3000:3000"    # UI  →  http://localhost:3000
+                       #        user: admin  pass: admin123
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning
+    depends_on:
+      - timescaledb
+    restart: unless-stopped
+    networks:
+      - iot_net
+
+  # ── SPB PUBLISHER (simulates ESP32 / PLC device) ─────────────
+  spb-publisher:
+    build:
+      context: ./spb-publisher
+      dockerfile: Dockerfile
+    container_name: spb-publisher
+    environment:
+      MQTT_HOST: emqx
+      MQTT_PORT: 1883
+      GROUP_ID: Factory-A
+      EDGE_NODE_ID: PLC-Line1
+      DEVICE_ID: TempSensor-01
+      PUBLISH_INTERVAL: 5          # seconds between DDATA publishes
+    depends_on:
+      - emqx
+    restart: unless-stopped
+    networks:
+      - iot_net
+
+  # ── SPB CONSUMER (decodes Sparkplug B → TimescaleDB) ─────────
+  spb-consumer:
+    build:
+      context: ./spb-consumer
+      dockerfile: Dockerfile
+    container_name: spb-consumer
+    environment:
+      MQTT_HOST: emqx
+      MQTT_PORT: 1883
+      TIMESCALE_DSN: "postgresql://iotuser:iotpass@timescaledb:5432/iotdb"
+    depends_on:
+      - emqx
+      - timescaledb
+    restart: unless-stopped
+    networks:
+      - iot_net
+
+networks:
+  iot_net:
+    driver: bridge
+
+volumes:
+  mosquitto_data:
+  mosquitto_log:
+  emqx_data:
+  emqx_log:
+  rabbitmq_data:
+  tsdb_data:
+  grafana_data:
